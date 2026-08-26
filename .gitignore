@@ -1,0 +1,22 @@
+# Python orchestration code and scripts (not part of this Rust-first repo)
+/strain2blong/
+/scripts/
+
+# Top-level markdown docs except the homepage README
+/*.md
+!README.md
+
+# Rust build artifacts and local cargo home
+target/
+**/.cargo_home/
+
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Data and results (kept in the companion analysis repo)
+/data/
+/results/
