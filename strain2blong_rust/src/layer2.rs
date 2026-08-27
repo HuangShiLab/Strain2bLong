@@ -13,7 +13,7 @@
 //! SV gate and Bayes gate are intentionally skipped in this first cut.
 
 use crate::index::TagIndex;
-use crate::matching::edit_distance_banded;
+use crate::matching::myers_distance;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -426,7 +426,7 @@ pub fn drop_near_copies(
             if u as usize >= index.tags.len() {
                 return false;
             }
-            edit_distance_banded(s, &index.tags[u as usize], max_edit) <= max_edit
+            myers_distance(s, &index.tags[u as usize], max_edit) <= max_edit
         });
         if !has_near {
             out.push(t);

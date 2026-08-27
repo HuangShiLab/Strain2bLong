@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::mpsc;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use rayon::Scope;
 
 use strain2blong_rust::extract::extract_read_tags;
 use strain2blong_rust::genome_rows::build_genome_rows;
@@ -15,6 +17,59 @@ use strain2blong_rust::layer2::{
     GenomeRowLite, SpeciesDecision, StrainRow,
 };
 use strain2blong_rust::patterns::build_patterns;
+use strain2blong_rust::patterns::TolerantSiteFinder;
+
+/// Per-thread accumulation result for one batch of reads.
+struct PartialResult {
+    counts: Vec<u64>,
+    divs: Vec<f64>,
+    n_tags: u64,
+    hit_events: u64,
+    divs_per_hit: Vec<f64>,
+}
+
+fn process_batch(
+    reads: Vec<(String, Vec<u8>)>,
+    finder: &TolerantSiteFinder,
+    index: &TagIndex,
+    max_edit: usize,
+    max_candidates: usize,
+) -> PartialResult {
+    let n_tags_total = index.tags.len();
+    let mut counts = vec![0u64; n_tags_total];
+    let mut divs = vec![0.0; n_tags_total];
+    let mut n_tags = 0u64;
+    let mut hit_events = 0u64;
+    let mut divs_per_hit = Vec::new();
+
+    for (_name, seq) in reads {
+        let seq = seq.to_ascii_uppercase();
+        for tag in extract_read_tags(&seq, finder) {
+            n_tags += 1;
+            let (best_ids, best) = index.match_edit(&tag, max_edit, max_candidates);
+            // Avoid inflating the abundance denominator when multiple tags tie for the
+            // best edit distance: assign the whole read event to a single deterministic
+            // tag (smallest tid) rather than counting it once per tied tag.
+            if best_ids.is_empty() {
+                continue;
+            }
+            let tid = *best_ids.iter().min().unwrap() as usize;
+            let div = best.unwrap() as f64 / tag.len() as f64;
+            hit_events += 1;
+            divs_per_hit.push(div);
+            counts[tid] += 1;
+            divs[tid] += div;
+        }
+    }
+
+    PartialResult {
+        counts,
+        divs,
+        n_tags,
+        hit_events,
+        divs_per_hit,
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "strain2blong_rust")]
@@ -79,36 +134,86 @@ fn main() -> Result<()> {
     let patterns = build_patterns(&args.enzymes)?;
     let finder = strain2blong_rust::patterns::TolerantSiteFinder::new(patterns, args.max_core_mm)?;
 
-    let mut counts: HashMap<u32, u32> = HashMap::new();
-    let mut divs: HashMap<u32, f64> = HashMap::new();
-    let mut n_tags: u64 = 0;
-    let mut hit_events: u64 = 0;
-    let mut divs_per_hit: Vec<f64> = Vec::new();
-
     let sample_id = Path::new(&args.reads)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "sample".to_string());
 
-    let reader = open_fastx(&args.reads)?;
-    for (_name, seq) in reader {
-        let seq = seq.to_ascii_uppercase();
-        for tag in extract_read_tags(&seq, &finder) {
-            n_tags += 1;
-            let (best_ids, best) = index.match_edit(&tag, args.max_edit, args.max_candidates);
-            // Avoid inflating the abundance denominator when multiple tags tie for the
-            // best edit distance: assign the whole read event to a single deterministic
-            // tag (smallest tid) rather than counting it once per tied tag.
-            if best_ids.is_empty() {
-                continue;
+    // Process reads in parallel batches. TagIndex/TolerantSiteFinder are
+    // read-only and shared across threads; each thread accumulates into its own
+    // per-tag arrays, which are merged after the scope completes.
+    // Use a small batch size so even 10x samples (~2.5k reads) generate enough
+    // tasks to keep all cores busy.
+    const BATCH_SIZE: usize = 128;
+    let max_edit = args.max_edit;
+    let max_candidates = args.max_candidates;
+    let (tx, rx) = mpsc::channel::<PartialResult>();
+
+    rayon::scope(|s: &Scope| {
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
+        let reader = open_fastx(&args.reads).expect("failed to open reads");
+        for (name, seq) in reader {
+            batch.push((name, seq));
+            if batch.len() >= BATCH_SIZE {
+                let batch = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                let tx = tx.clone();
+                let finder_ref = &finder;
+                let index_ref = &index;
+                s.spawn(move |_| {
+                    tx.send(process_batch(
+                        batch,
+                        finder_ref,
+                        index_ref,
+                        max_edit,
+                        max_candidates,
+                    ))
+                    .expect("partial result channel send failed");
+                });
             }
-            let tid = *best_ids.iter().min().unwrap();
-            let div = best.unwrap() as f64 / tag.len() as f64;
-            hit_events += 1;
-            divs_per_hit.push(div);
-            *counts.entry(tid).or_insert(0) += 1;
-            *divs.entry(tid).or_insert(0.0) += div;
         }
+        if !batch.is_empty() {
+            let tx = tx.clone();
+            let finder_ref = &finder;
+            let index_ref = &index;
+            s.spawn(move |_| {
+                tx.send(process_batch(
+                    batch,
+                    finder_ref,
+                    index_ref,
+                    max_edit,
+                    max_candidates,
+                ))
+                .expect("partial result channel send failed");
+            });
+        }
+    });
+    drop(tx);
+
+    let n_tags: u64;
+    let hit_events: u64;
+    let divs_per_hit: Vec<f64>;
+    let counts_vec: Vec<u32>;
+    let divs_vec: Vec<f64>;
+    {
+        let mut merged_counts = vec![0u64; index.tags.len()];
+        let mut merged_divs = vec![0.0; index.tags.len()];
+        let mut total_tags = 0u64;
+        let mut total_hits = 0u64;
+        let mut all_divs = Vec::new();
+        for partial in rx {
+            total_tags += partial.n_tags;
+            total_hits += partial.hit_events;
+            all_divs.extend(partial.divs_per_hit);
+            for (i, c) in partial.counts.into_iter().enumerate() {
+                merged_counts[i] += c;
+                merged_divs[i] += partial.divs[i];
+            }
+        }
+        n_tags = total_tags;
+        hit_events = total_hits;
+        divs_per_hit = all_divs;
+        counts_vec = merged_counts.iter().map(|&c| c as u32).collect();
+        divs_vec = merged_divs;
     }
 
     // Estimate the per-base sequencing-error divergence as the mean of all
@@ -119,14 +224,6 @@ fn main() -> Result<()> {
     } else {
         divs_per_hit.iter().sum::<f64>() / divs_per_hit.len() as f64
     };
-
-    // Flatten counts/divs into per-tag arrays aligned with index.
-    let counts_vec: Vec<u32> = (0..index.tags.len() as u32)
-        .map(|tid| *counts.get(&tid).unwrap_or(&0))
-        .collect();
-    let divs_vec: Vec<f64> = (0..index.tags.len() as u32)
-        .map(|tid| *divs.get(&tid).unwrap_or(&0.0))
-        .collect();
 
     let genome_rows = build_genome_rows(
         &index,
@@ -144,8 +241,18 @@ fn main() -> Result<()> {
     };
 
     let out_counts = CountsOut {
-        counts,
-        divs,
+        counts: counts_vec
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| c > 0)
+            .map(|(tid, &c)| (tid as u32, c))
+            .collect(),
+        divs: divs_vec
+            .iter()
+            .enumerate()
+            .filter(|(_, &d)| d > 0.0)
+            .map(|(tid, &d)| (tid as u32, d))
+            .collect(),
         phased_counts: HashMap::new(),
         phased_divs: HashMap::new(),
         genome_rows: genome_rows.clone(),

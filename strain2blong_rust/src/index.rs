@@ -1,7 +1,7 @@
 //! TagIndex: binary loader, seed index, and S3 matching.
 
 use crate::extract::revcomp;
-use crate::matching::edit_distance_banded;
+use crate::matching::myers_distance;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::fs::File;
@@ -176,8 +176,8 @@ impl TagIndex {
         let mut best_ids: Vec<u32> = Vec::new();
         for &tid in &cands {
             let db = &self.tags[tid as usize];
-            let d = edit_distance_banded(tag, db, max_edit)
-                .min(edit_distance_banded(&rc, db, max_edit));
+            let d = myers_distance(tag, db, max_edit)
+                .min(myers_distance(&rc, db, max_edit));
             if d > max_edit {
                 continue;
             }
