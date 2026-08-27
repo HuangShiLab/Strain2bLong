@@ -4,6 +4,11 @@ use crate::patterns::{PatternSpec, TolerantSiteFinder};
 
 const COMP: [u8; 256] = {
     let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as u8;
+        i += 1;
+    }
     table[b'A' as usize] = b'T';
     table[b'C' as usize] = b'G';
     table[b'G' as usize] = b'C';
@@ -26,12 +31,14 @@ pub fn canonical(tag: &[u8]) -> Vec<u8> {
 }
 
 /// Extract all read tags using the tolerant site finder.
+/// Tags are returned in the orientation found in the read; the matcher queries
+/// both forward and reverse-complement against the canonical reference tags.
 pub fn extract_read_tags(seq: &[u8], finder: &TolerantSiteFinder) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for (start, pi) in finder.find_tags(seq) {
         let tag_len = finder.patterns()[pi].tag_len;
         let tag = &seq[start..start + tag_len];
-        out.push(canonical(tag));
+        out.push(tag.to_vec());
     }
     out
 }
@@ -67,6 +74,14 @@ mod tests {
     fn test_revcomp() {
         assert_eq!(revcomp(b"ACGT"), b"ACGT".to_vec());
         assert_eq!(revcomp(b"AAAC"), b"GTTT".to_vec());
+    }
+
+    #[test]
+    fn test_revcomp_n_and_non_acgt() {
+        // N and any non-ACGT character should map to themselves.
+        assert_eq!(revcomp(b"ACGTN"), b"NACGT".to_vec());
+        assert_eq!(revcomp(b"ACGT!"), b"!ACGT".to_vec());
+        assert_eq!(revcomp(b"N"), b"N".to_vec());
     }
 
     #[test]

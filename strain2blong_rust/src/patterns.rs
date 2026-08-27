@@ -121,7 +121,7 @@ fn build_anchors(
         let mut variants: Vec<Vec<u8>> = vec![vec![]];
         while i < core_cons.len() && core_cons[i].is_some() {
             let allowed = core_cons[i].as_ref().unwrap();
-            let mut next: Vec<Vec<u8>> = Vec::new();
+            let mut next: Vec<Vec<u8>> = Vec::with_capacity(variants.len() * allowed.len());
             for v in &variants {
                 for b in BASES {
                     if allowed.contains(b) {
@@ -139,18 +139,17 @@ fn build_anchors(
     }
 
     let mut anchors: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut seen: std::collections::HashSet<(usize, Vec<u8>)> = std::collections::HashSet::new();
     if !runs.is_empty() {
         let first = &runs[0];
         let last = runs.last().unwrap();
         for (run_start, variants) in [first, last] {
-            // Python: longest variant (all same length) then [:8]. Deterministically pick first.
-            let mut anchor = variants[0].clone();
-            if anchor.len() > 8 {
-                anchor.truncate(8);
-            }
-            if anchor.len() >= 2 {
-                let dup = anchors.iter().any(|(_, a)| a == &anchor);
-                if !dup {
+            for v in variants {
+                let mut anchor = v.clone();
+                if anchor.len() > 8 {
+                    anchor.truncate(8);
+                }
+                if anchor.len() >= 2 && seen.insert((core_start + *run_start, anchor.clone())) {
                     anchors.push((core_start + *run_start, anchor));
                 }
             }
@@ -159,43 +158,97 @@ fn build_anchors(
     anchors
 }
 
+// ---- Overlapping anchor trie ------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct TrieNode {
+    child: [Option<usize>; 4],
+    out: Vec<(usize, usize)>, // (pattern_idx, window_start_offset)
+}
+
+#[derive(Debug, Clone)]
+struct AnchorTrie {
+    nodes: Vec<TrieNode>,
+}
+
+impl AnchorTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+        }
+    }
+
+    fn base_idx(b: u8) -> Option<usize> {
+        match b {
+            b'A' => Some(0),
+            b'C' => Some(1),
+            b'G' => Some(2),
+            b'T' => Some(3),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, seq: &[u8], pattern_idx: usize, win_off: usize) {
+        let mut cur = 0;
+        for &b in seq {
+            let i = Self::base_idx(b).expect("anchor sequences must be ACGT");
+            let next = match self.nodes[cur].child[i] {
+                Some(n) => n,
+                None => {
+                    self.nodes.push(TrieNode::default());
+                    let n = self.nodes.len() - 1;
+                    self.nodes[cur].child[i] = Some(n);
+                    n
+                }
+            };
+            cur = next;
+        }
+        self.nodes[cur].out.push((pattern_idx, win_off));
+    }
+
+    /// Overlapping scan of `seq`. Returns tuples of (match_start, pattern_idx, win_off).
+    fn find_all(&self, seq: &[u8]) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for start in 0..seq.len() {
+            let mut cur = 0;
+            for i in start..seq.len() {
+                let b = seq[i];
+                let bi = match Self::base_idx(b) {
+                    Some(x) => x,
+                    None => break,
+                };
+                match self.nodes[cur].child[bi] {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+                for &(pi, win_off) in &self.nodes[cur].out {
+                    out.push((start, pi, win_off));
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TolerantSiteFinder {
     patterns: Vec<PatternSpec>,
     max_core_mm: usize,
-    /// anchor string -> list of (pattern_idx, window_start_offset)
-    anchor_map: std::collections::HashMap<Vec<u8>, Vec<(usize, usize)>>,
-    /// Regex alternation of all anchors, long first.
-    anchor_re: Regex,
+    anchor_trie: AnchorTrie,
 }
 
 impl TolerantSiteFinder {
     pub fn new(patterns: Vec<PatternSpec>, max_core_mm: usize) -> Result<Self> {
-        let mut anchor_map: std::collections::HashMap<Vec<u8>, Vec<(usize, usize)>> =
-            std::collections::HashMap::new();
+        let mut anchor_trie = AnchorTrie::new();
         for (pi, spec) in patterns.iter().enumerate() {
             for (win_off, anchor) in &spec.anchors {
-                // build_anchors already returns absolute window offset.
-                anchor_map
-                    .entry(anchor.clone())
-                    .or_default()
-                    .push((pi, *win_off));
+                anchor_trie.insert(anchor, pi, *win_off);
             }
         }
-        // Build alternation regex, long anchors first to prefer them.
-        let mut anchors: Vec<Vec<u8>> = anchor_map.keys().cloned().collect();
-        anchors.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        let pattern_str = anchors
-            .iter()
-            .map(|a| regex::escape(std::str::from_utf8(a).unwrap()))
-            .collect::<Vec<_>>()
-            .join("|");
-        let anchor_re = Regex::new(&pattern_str)?;
         Ok(Self {
             patterns,
             max_core_mm,
-            anchor_map,
-            anchor_re,
+            anchor_trie,
         })
     }
 
@@ -208,22 +261,19 @@ impl TolerantSiteFinder {
         let n = seq.len();
         let mut out = Vec::new();
         let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
-        for m in self.anchor_re.find_iter(std::str::from_utf8(seq).unwrap_or("")) {
-            let anchor = m.as_str().as_bytes();
-            for (pi, win_off) in self.anchor_map.get(anchor).unwrap_or(&Vec::new()) {
-                let start = m.start().saturating_sub(*win_off);
-                if start + self.patterns[*pi].tag_len > n {
-                    continue;
-                }
-                let key = (start, *pi);
-                if seen.contains(&key) {
-                    continue;
-                }
-                seen.insert(key);
-                let window = &seq[start..start + self.patterns[*pi].tag_len];
-                if self.patterns[*pi].core_mismatches(window) <= self.max_core_mm {
-                    out.push((start, *pi));
-                }
+        for (match_start, pi, win_off) in self.anchor_trie.find_all(seq) {
+            let start = match_start.saturating_sub(win_off);
+            if start + self.patterns[pi].tag_len > n {
+                continue;
+            }
+            let key = (start, pi);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.insert(key);
+            let window = &seq[start..start + self.patterns[pi].tag_len];
+            if self.patterns[pi].core_mismatches(window) <= self.max_core_mm {
+                out.push((start, pi));
             }
         }
         out
@@ -314,6 +364,16 @@ mod tests {
     }
 
     #[test]
+    fn test_haeiv_anchor_variants() {
+        let spec = PatternSpec::new("HaeIV", r"[ACGT]{7}GA[CT][ACGT]{5}[AG]TC[ACGT]{9}", 27, false).unwrap();
+        let anchor_seqs: std::collections::HashSet<Vec<u8>> = spec.anchors.iter().map(|(_, a)| a.clone()).collect();
+        assert!(anchor_seqs.contains(&b"GAC"[..]));
+        assert!(anchor_seqs.contains(&b"GAT"[..]));
+        assert!(anchor_seqs.contains(&b"ATC"[..]));
+        assert!(anchor_seqs.contains(&b"GTC"[..]));
+    }
+
+    #[test]
     fn test_exact_site_found_tolerantly() {
         let spec = PatternSpec::new("BcgI", r"[ACGT]{10}CGA[ACGT]{6}TGC[ACGT]{10}", 32, false).unwrap();
         let body = bcgi_window("CGA", "CCCCCC", "TGC");
@@ -359,5 +419,17 @@ mod tests {
         site.extend_from_slice(b"TT");
         let finder = TolerantSiteFinder::new(vec![spec], 2).unwrap();
         assert_eq!(finder.find_tags(&site).len(), 0);
+    }
+
+    #[test]
+    fn test_overlapping_anchor_scan() {
+        // Pattern: [ACGT]{2}AC[ACGT]{2}AC[ACGT]{2}, tag_len = 10
+        // Constrained runs at offset 2 (AC) and offset 6 (AC).
+        let spec = PatternSpec::new("X", r"[ACGT]{2}AC[ACGT]{2}AC[ACGT]{2}", 10, false).unwrap();
+        let finder = TolerantSiteFinder::new(vec![spec], 0).unwrap();
+        // Non-overlapping regex would find the first site and skip the second.
+        let seq = b"ACACACACACAC"; // valid tag windows at 0 and 2
+        let hits = finder.find_tags(seq);
+        assert_eq!(hits.len(), 2, "overlapping anchors should produce two hits");
     }
 }

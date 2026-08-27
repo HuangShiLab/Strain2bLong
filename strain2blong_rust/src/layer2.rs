@@ -29,7 +29,6 @@ const MIN_CONSISTENCY: f64 = 0.5;
 const SINGLETON_SAFE_DEPTH: f64 = 3.0;
 const TRIM_FRACTION: usize = 100;
 
-const SP_RESOLVE_FLOOR: f64 = 200.0;
 const SP_DETECT: usize = 10;
 const MIN_FLOOR_FRACTION: f64 = 0.25;
 
@@ -183,8 +182,8 @@ pub fn build_cluster_panels(
             continue;
         }
 
-        let gated_sps: HashSet<String> =
-            occ.iter().filter(|(s, _)| want.contains(s)).map(|(s, _)| s.clone()).collect();
+        // Species set across all owners in the full DB (not just passed species).
+        let all_sps: HashSet<String> = occ.iter().map(|(s, _)| s.clone()).collect();
 
         // Add tag to cluster tag sets.
         for (sp, cid) in &occ {
@@ -197,19 +196,22 @@ pub fn build_cluster_panels(
             }
         }
 
-        // Species-specific marker: owned only by genomes from one passed species.
-        if gated_sps.len() == 1 {
-            let sp = gated_sps.iter().next().unwrap().clone();
-            if let Some(d) = out.get_mut(&sp) {
-                d.specific.insert(tid as u32);
-            }
-            let clus_of_sp: HashSet<String> =
-                occ.iter().filter(|(s, _)| *s == sp).map(|(_, c)| c.clone()).collect();
-            if clus_of_sp.len() == 1 {
-                let cid = clus_of_sp.iter().next().unwrap().clone();
+        // Species-specific marker: owned only by genomes from a single species
+        // (judged against the whole reference panel), and that species is wanted.
+        if all_sps.len() == 1 {
+            let sp = all_sps.iter().next().unwrap().clone();
+            if want.contains(&sp) {
                 if let Some(d) = out.get_mut(&sp) {
-                    if let Some(cl) = d.clusters.get_mut(&cid) {
-                        cl.unique.push(tid as u32);
+                    d.specific.insert(tid as u32);
+                }
+                let clus_of_sp: HashSet<String> =
+                    occ.iter().filter(|(s, _)| *s == sp).map(|(_, c)| c.clone()).collect();
+                if clus_of_sp.len() == 1 {
+                    let cid = clus_of_sp.iter().next().unwrap().clone();
+                    if let Some(d) = out.get_mut(&sp) {
+                        if let Some(cl) = d.clusters.get_mut(&cid) {
+                            cl.unique.push(tid as u32);
+                        }
                     }
                 }
             }
@@ -284,10 +286,13 @@ pub fn panel_stats(obs: &[u32]) -> PanelStats {
 
 pub fn species_resolve_gate(
     present: usize,
+    panel: usize,
     lambda_sp: f64,
-    floor: f64,
     detect: usize,
 ) -> (bool, usize) {
+    // Scale the floor with panel size so small species panels are not permanently
+    // guard_blocked, while keeping a cap to avoid over-relaxing large panels.
+    let floor = (panel as f64 * 0.5).max(10.0).min(200.0);
     let reachable = detectable_fraction(lambda_sp).clamp(MIN_FLOOR_FRACTION, 1.0);
     let gate = ((floor * reachable).ceil() as usize).max(detect).max(1);
     (present >= gate, gate)
@@ -301,26 +306,34 @@ pub fn hit_div_quantile(
     divs: &[f64],
     q: f64,
 ) -> Option<f64> {
-    let mut vals: Vec<f64> = Vec::new();
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    let mut total_weight = 0.0;
     for &tid in tids {
         let t = tid as usize;
         if t >= counts.len() {
             continue;
         }
-        let c = counts[t];
-        if c == 0 {
+        let c = counts[t] as f64;
+        if c <= 0.0 {
             continue;
         }
-        let avg = divs[t] / c as f64;
-        // Replicate avg count times.
-        vals.resize(vals.len() + c as usize, avg);
+        let avg = divs[t] / c;
+        pairs.push((avg, c));
+        total_weight += c;
     }
-    if vals.is_empty() {
+    if pairs.is_empty() {
         return None;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let idx = ((q * vals.len() as f64) as usize).min(vals.len() - 1);
-    Some(vals[idx])
+    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let target = q * total_weight;
+    let mut acc = 0.0;
+    for &(avg, w) in &pairs {
+        acc += w;
+        if acc >= target {
+            return Some(avg);
+        }
+    }
+    pairs.last().map(|(avg, _)| *avg)
 }
 
 /// Phase-aware q25 wrapper.
@@ -542,17 +555,11 @@ pub fn clr_strain_rows(
     divs: &[f64],
     passed_species: &[String],
     total_tag_obs: u64,
+    e_hat: f64,
     phased_counts: Option<&[u32]>,
     phased_divs: Option<&[f64]>,
 ) -> Result<(Vec<StrainRow>, HashMap<String, serde_json::Value>)> {
     let panels = build_cluster_panels(index, manifest, passed_species)?;
-
-    let tot_hits: u64 = counts.iter().map(|&c| c as u64).sum();
-    let e_hat = if tot_hits > 0 {
-        divs.iter().sum::<f64>() / tot_hits as f64
-    } else {
-        0.0
-    };
 
     let mut rows: Vec<StrainRow> = Vec::new();
     let mut status: HashMap<String, serde_json::Value> = HashMap::new();
@@ -571,7 +578,7 @@ pub fn clr_strain_rows(
         let sp_stats = panel_stats(&sp_obs);
         let mc = min_count_for(sp_stats.depth);
         let present: usize = sp_obs.iter().filter(|&&c| c >= mc as u32).count();
-        let (ok, gate) = species_resolve_gate(present, sp_stats.depth, SP_RESOLVE_FLOOR, SP_DETECT);
+        let (ok, gate) = species_resolve_gate(present, sp_stats.panel, sp_stats.depth, SP_DETECT);
         let sp_info = serde_json::json!({
             "markers_seen": present,
             "markers_total": sp_stats.panel,
@@ -887,10 +894,15 @@ fn format_f64(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         return format!("{:.1}", v);
     }
-    format!("{:.17}", v)
+    let s = format!("{:.6}", v)
         .trim_end_matches('0')
         .trim_end_matches('.')
-        .to_string()
+        .to_string();
+    if s.is_empty() || s == "-" {
+        "0.0".to_string()
+    } else {
+        s
+    }
 }
 
 // ---- Tests ------------------------------------------------------------------
@@ -922,7 +934,7 @@ mod tests {
                 vec![2],    // unique to sp2
             ],
             genome_tag_ids: vec![vec![0, 1], vec![0, 2], vec![3]],
-            seed_index: HashMap::new(),
+            seed_index: Vec::new(),
         }
     }
 
@@ -999,12 +1011,21 @@ mod tests {
 
     #[test]
     fn test_species_resolve_gate() {
-        let (ok, gate) = species_resolve_gate(200, 5.0, 200.0, 10);
+        // panel=400 -> floor capped at 200, behaves like the old hard-coded constant.
+        let (ok, gate) = species_resolve_gate(200, 400, 5.0, 10);
         assert!(ok);
         assert_eq!(gate, 199); // ceil(200 * (1 - e^-5)) = ceil(198.65) = 199
-        let (ok2, gate2) = species_resolve_gate(5, 0.01, 200.0, 10);
+        let (ok2, gate2) = species_resolve_gate(5, 400, 0.01, 10);
         assert!(!ok2);
         assert_eq!(gate2, 50); // ceil(200 * 0.25) = 50
+    }
+
+    #[test]
+    fn test_species_resolve_gate_small_panel() {
+        // panel=100 -> floor=50; with high depth and full detection it should pass.
+        let (ok, gate) = species_resolve_gate(100, 100, 10.0, 10);
+        assert!(ok);
+        assert_eq!(gate, 50); // ceil(50 * 1.0) = 50
     }
 
     #[test]

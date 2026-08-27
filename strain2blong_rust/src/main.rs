@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -30,7 +32,7 @@ struct Args {
     max_core_mm: usize,
     #[arg(long, default_value_t = 6)]
     max_edit: usize,
-    #[arg(long, default_value_t = 12)]
+    #[arg(long, default_value_t = 10)]
     seed_len: usize,
     #[arg(long, default_value_t = 100)]
     min_shared_tags: usize,
@@ -81,7 +83,7 @@ fn main() -> Result<()> {
     let mut divs: HashMap<u32, f64> = HashMap::new();
     let mut n_tags: u64 = 0;
     let mut hit_events: u64 = 0;
-    let mut tot_div: f64 = 0.0;
+    let mut divs_per_hit: Vec<f64> = Vec::new();
 
     let sample_id = Path::new(&args.reads)
         .file_name()
@@ -94,20 +96,29 @@ fn main() -> Result<()> {
         for tag in extract_read_tags(&seq, &finder) {
             n_tags += 1;
             let (best_ids, best) = index.match_edit(&tag, args.max_edit, args.max_candidates);
+            // Avoid inflating the abundance denominator when multiple tags tie for the
+            // best edit distance: assign the whole read event to a single deterministic
+            // tag (smallest tid) rather than counting it once per tied tag.
             if best_ids.is_empty() {
                 continue;
             }
+            let tid = *best_ids.iter().min().unwrap();
             let div = best.unwrap() as f64 / tag.len() as f64;
             hit_events += 1;
-            tot_div += div;
-            for &tid in &best_ids {
-                *counts.entry(tid).or_insert(0) += 1;
-                *divs.entry(tid).or_insert(0.0) += div;
-            }
+            divs_per_hit.push(div);
+            *counts.entry(tid).or_insert(0) += 1;
+            *divs.entry(tid).or_insert(0.0) += div;
         }
     }
 
-    let e_hat = if hit_events > 0 { tot_div / hit_events as f64 } else { 0.0 };
+    // Estimate the per-base sequencing-error divergence as the mean of all
+    // per-hit divergences. This matches the Python prototype and avoids the
+    // 10th-percentile collapsing to 0 on HiFi data, which breaks ANI correction.
+    let e_hat = if divs_per_hit.is_empty() {
+        0.0
+    } else {
+        divs_per_hit.iter().sum::<f64>() / divs_per_hit.len() as f64
+    };
 
     // Flatten counts/divs into per-tag arrays aligned with index.
     let counts_vec: Vec<u32> = (0..index.tags.len() as u32)
@@ -142,8 +153,14 @@ fn main() -> Result<()> {
 
     let stats_path = format!("{}_clr_stats.json", args.out);
     let counts_path = format!("{}_counts.json", args.out);
-    std::fs::write(&stats_path, serde_json::to_string_pretty(&stats)?)?;
-    std::fs::write(&counts_path, serde_json::to_string_pretty(&out_counts)?)?;
+    {
+        let fh = BufWriter::new(File::create(&stats_path)?);
+        serde_json::to_writer(fh, &stats)?;
+    }
+    {
+        let fh = BufWriter::new(File::create(&counts_path)?);
+        serde_json::to_writer(fh, &out_counts)?;
+    }
 
     eprintln!(
         "Rust Layer-1 done: read_tags={}, hit_events={}, e_hat={:.4}, rows={}, stats->{}, counts->{}",
@@ -224,6 +241,7 @@ fn run_layer2(
         divs_vec,
         &passed_species,
         n_tags,
+        stats.e_hat,
         None,
         None,
     )?;

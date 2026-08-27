@@ -83,7 +83,6 @@ pub fn build_genome_rows(
 mod tests {
     use super::*;
     use crate::index::TagIndex;
-    use std::collections::HashMap;
 
     fn tiny_index() -> TagIndex {
         TagIndex {
@@ -92,7 +91,7 @@ mod tests {
             tags: vec![vec![b'A'; 32], vec![b'C'; 32], vec![b'G'; 32]],
             owners: vec![vec![0, 1], vec![0], vec![1]],
             genome_tag_ids: vec![vec![0, 1], vec![0, 2]],
-            seed_index: HashMap::new(),
+            seed_index: Vec::new(),
         }
     }
 
